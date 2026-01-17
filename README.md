@@ -16,6 +16,11 @@ dechiper brainworm (and libpol) runes and make em look pretty :)
 
 changelog:
 
+1.5
+- add support for way more rune types and their krazy kombinations
+- fix some runes not displaying their proper colours
+- removed herobrine
+
 1.4.1
 - new feature: click magnifying glass on a post to reveal its true contents
 - fix broken runes after update
