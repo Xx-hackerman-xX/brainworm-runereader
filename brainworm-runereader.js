@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Wormlang RuneReader
-// @version      1.4.1
+// @version      1.5
 // @description  automagically decode wormlang runes
 // @match        *://*.libpol.org/*
 // @run-at       document-idle
@@ -14,21 +14,27 @@
 
 /*
 
+  1.5
+  - add support for way more rune types and their krazy kombinations
+  - fix some runes not displaying their proper colours
+  - removed herobrine
+
   1.4.1
   - new feature: click magnifying glass on a post to reveal its true contents
   - fix broken runes after update
   - code cleanup
 
-  1.3.5
-  - remove debug strings that were sometimes visible on self-image text
-  - better handling of public commands
-  - remove references to brainworm... rip...
-  - probably broke some shit but i'll just run with it for now
-
 */
 
+
+
+
+
+/* UTIL & CONSTANTS */
+
+
+/* return context-appropriate window.require(path) */
 function windowRequire(path) {
-  // return context-appropriate window.require(path)
   try {
     window.require(path)
   } catch {
@@ -38,13 +44,18 @@ function windowRequire(path) {
   return window.require(path)
 }
 
-// pretty announce script details in console
+
+/* pretty announce script details in console */
 function announce() {
   console.log(`%c[[ ${GM_info.script.name} v${GM_info.script.version} loaded ]]`, "color:lime; background:black;")
 }
 
-// async sleep
-const sleep = ms => new Promise(res => setTimeout(res, ms))
+
+/* async sleep */
+function sleep(ms) {
+  return new Promise(res => setTimeout(res, ms))
+}
+
 
 var RUNEREADER_STATE = true  // start on
 var vanilla_socket_onmessage  // replaced later
@@ -54,18 +65,274 @@ const TOGGLE_BUTTON_ID = "toggle-runereader"
 const RUNEREADER_ON = "runereader ON"
 const RUNEREADER_OFF = "runereader OFF"
 
+const ROOT_RUNE = ";"  // the alpha and the omega, the root of all worm magicks
+
 // magnifying glass svg
 const REVEAL_SVG = `<svg viewBox="0 0 512 512"><path d="M376.324,312.508c49.638-78.774,40.238-184.326-28.306-252.871c-79.507-79.515-208.872-79.515-288.388,0 c-79.507,79.516-79.507,208.873,0,288.379c68.536,68.544,174.115,77.935,252.88,28.306l135.668,135.676L512,448.186 L376.324,312.508z M296.543,296.542c-51.121,51.139-134.308,51.139-185.439,0c-51.121-51.121-51.112-134.299,0.009-185.43 c51.122-51.121,134.309-51.13,185.43-0.008C347.665,162.243,347.665,245.421,296.543,296.542z" transform="translate(0 1)"></path></svg>`
 
 // websocket message flags. stolen from vanilla message handler definition
-const message = {
+const MESSAGE = {
 	insertPost: 1,  // new post
 	concat: 33,
 }
 
+
+
+
+
+/* CSS RUNE FACTORY */
+
+
+const baseRunes = {
+  targeted: '>',  // act on quoted post
+  masked: ',',  // runespeak to quoted poster
+  player: '.',  // wormwatch
+  image: ';',  // image
+  react: '+',  // reactions
+  value: '?',  // idk...
+  body: '*',  // idk...
+  // pseudoCommand: '#',  // doesn't actually gain its own class when used, so we can't detect it. ignoring for now
+}
+
+
+const modifierRunes = {
+  hidden: '|',  // hide runes entirely
+  public: '!',  // reveal rune text
+  // assuming neither value nor body are modifiers...
+}
+
+
+// definitions for standard runes that do normal things
+// rune: the specific runes needed to cast, displays in box, always visible
+// color: colour of the text and left border
+// classList: list of classes that identify this rune. all are combined in the querySelectors (e.g. 'class1.class2.class3')
+// description: human-readable description of the rune that appears on mouse hover
+const predefinedSwatches = [
+
+  // this one gotta be first so it can be overridden by more specific querySelectors
+  // runes that are only public should always be revealed selfposts (;!). except when they're not. idk sometimes it goes weird
+  {
+    rune: ";!",
+    color: "white",
+    classList: ["public"],
+    description: "public self post",
+  },
+
+  // might not need this one, idk if it can ever be seen
+  {
+    rune: ";|",
+    color: "white",
+    classList: ["hidden"],
+    description: "hidden self post",
+  },
+
+  {
+    rune: ";,",
+    color: "magenta",
+    classList: ["masked"],
+    description: "runespeak",
+  },
+
+  {
+    rune: ";.",
+    color: "pink",
+    classList: ["player"],
+    description: "wormwatch",
+  },
+
+  {
+    rune: ";>",
+    color: "cyan",
+    classList: ["targeted"],
+    description: "target post",
+  },
+
+  {
+    rune: ";;",
+    color: "white",
+    classList: ["image"],
+    description: "self image",
+  },
+
+  {
+    rune: ";;>",
+    color: "lime",
+    classList: ["targeted", "image"],
+    description: "target image",
+  },
+
+  {
+    rune: ";+",
+    color: "red",
+    classList: ["react"],
+    description: "self react",
+  },
+
+  {
+    rune: ";>+",
+    color: "red",
+    classList: ["targeted", "react"],
+    description: "target react",
+  },
+
+  {
+    rune: ";?",
+    color: "grey",
+    classList: ["value"],
+    description: "value",
+  },
+
+  {
+    rune: ";*",
+    color: "grey",
+    classList: ["body"],
+    description: "body",
+  }
+]
+
+
+/* return all possible combinations of items (ignoring order) from array. stolen from https://stackoverflow.com/a/59942031 */
+function getCombinations(valuesArray) {
+  let combos = []
+  let temp
+  var totalCombos = Math.pow(2, valuesArray.length)
+  for (let i = 0; i < totalCombos; i++) {
+    temp = []
+    for (let j = 0; j < valuesArray.length; j++) {
+      if ((i & Math.pow(2, j))) {
+        temp.push(valuesArray[j])
+      }
+    }
+    if (temp.length > 0) {
+      combos.push(temp)
+    }
+  }
+  combos.sort((a, b) => a.length - b.length)
+  return combos
+}
+
+
+/* create css for a rune swatch */
+function cssFactory(swatch) {
+  const allClasses = swatch.classList.join('.')
+
+  // default css
+  let lines = [
+    `.def.${allClasses} {color: ${swatch.color} !important; border-color: ${swatch.color};}`,  // set colours
+    `.def:not(.revealed).${allClasses} {color: ${swatch.color} !important}`,  // override vanilla colours in some cases
+    `.def.${allClasses}:before {content: "${swatch.rune} "}`,  // typed runes
+    `.def.${allClasses}:hover:before {content: "[${swatch.description}] "}`,  // description on hover
+  ]
+
+  // crazy combo styles
+  // these currently also need to be set within the modifiers... maybe some day this will be nicer
+  if (swatch.crazy) {
+    lines.push(
+      `.def.${allClasses} {border-style: double}`,  // set doublethick border
+    )
+  }
+
+  // add every combination of modifiers
+  getCombinations(Object.keys(modifierRunes))
+    .forEach((modifiers) => {
+
+      // only add these modifiers if they are mututally exclusive from this current swatch
+      if (modifiers.some( item => swatch.classList.includes(item) )) {
+        return
+      }
+
+      let rune = swatch.rune
+      modifiers.forEach((m) => {
+        rune = rune.slice(0,1) + modifierRunes[m] + rune.slice(1)  // slip the modifier just after the leading semicolon
+      })
+
+      const description = modifiers.join(" ") + " " + swatch.description
+
+      const modifierClasses = modifiers.join(".")
+
+      lines.push(
+        `.def.${modifierClasses}.${allClasses}:before {content: "${rune} "}`,
+        `.def.${modifierClasses}.${allClasses}:hover:before {content: "[${description}] "}`
+      )
+
+      if (swatch.crazy) {
+        lines.push(
+          `.def.${modifierClasses}.${allClasses} {border-style: double}`,  // set doublethick border
+        )
+      }
+
+  })
+
+  return lines.join('\n')
+}
+
+
+/* return css for predefined runes */
+function getNormalRuneCSS() {
+  let output = ""
+  for (let swatch of predefinedSwatches) {
+    output += cssFactory(swatch) + "\n"
+  }
+  return output
+}
+
+
+/* return css for all nonsensical combinations of runes */
+function getCrazyRuneCSS() {
+
+  // normal pre-defined class combos
+  let predefinedCombos = []
+  for (let swatch of predefinedSwatches) {
+    predefinedCombos.push(swatch.classList.toSorted())
+  }
+  const predefinedCombosStrings = predefinedCombos.map( (combo) => combo.toString() )  // for filtering, cause js thinks [1,2] != [1,2] if they're different objects...
+
+  // all possible combinations of classes (mostly nonsense)
+  let allCombos = getCombinations(Object.keys(baseRunes).toSorted())
+  for (let i in allCombos) {
+    allCombos[i].sort()
+  }
+
+  // filter just the crazy stuff. anything not already defined is considered crazy (#society)
+  let crazyCombos = []
+  allCombos.forEach((combo) => {
+    if (!predefinedCombosStrings.includes(combo.toString())) {
+      crazyCombos.push(combo)
+    }
+  })
+
+  // spit out the css for every crazy combo
+  let output = ""
+  for (const combo of crazyCombos) {
+    let swatch = {
+      classList: [],
+      rune: "",
+      description: "",
+      color: "orange",
+      crazy: true,
+    }
+
+    swatch.classList = combo
+
+    let thisRune = ROOT_RUNE
+    swatch.classList.forEach((className) => { thisRune += baseRunes[className] })  // add each rune
+    swatch.rune = thisRune
+
+    swatch.description = swatch.classList.join(' ')
+    swatch.description = swatch.description.replace("player", "wormwatch").replace("masked", "runespeak")  // human-readable description :)
+    swatch.description += " " + "?".repeat(swatch.classList.length)  // ?????
+
+    output += cssFactory(swatch) + "\n"
+  }
+  return output
+
+
+}
+
+
 const LOVELY_CSS = `
 /* base for all runetext */
-.def.masked, .def.targeted, .def.player, .hide-live-body, .def.public {
+.hide-live-body, .def.masked, .def.targeted, .def.player, .def.public, .def.react {
     display: block !important;
     width: 100%;
     padding: 10px;
@@ -75,88 +342,19 @@ const LOVELY_CSS = `
     text-shadow: none !important;
     font-weight: normal !important;
     background: black !important;
-    color: white;  /* you should never see this!! */
+    color: white;
     border-left: 2px solid white;
+    margin-top: 5px;
 }
 .def.masked:before, .def.targeted:before, .def.player:before {
     content: "[runereader broke... if you see this, pls tell me!!! :) thx]"  /* you should never see this!! */
 }
 
-/* TIER 1 - THE SURFACE */
-/* ; self post - only visible through public class on its own. commands that are public but not selfpost are overwritten by more specific classes further on */
-.def.public {color: mediumorchid !important; border-color: mediumorchid;}
-.def.public:before {content: "; "}
-.def.public:hover:before {content: "[self post] "}
-/* ;, runespeak */
-.def.masked {color: magenta !important; border-color: magenta;}
-.def.masked:before {content: ";, "}
-.def.masked:hover:before {content: "[runespeak] "}
-/* ;> target post */
-.def.targeted {color: cyan !important; border-color: cyan}
-.def.targeted:before {content: ";> "}
-.def.targeted:hover:before {content: "[target post] "}
-/* ;; self image (rarely visible) */
-.def.image {color: white !important; border-color: white}
-.def.image:before {content: ";; "}
-.def.image:hover:before {content: "[self image] "}
-/* ;. wormwatch */
-.def.player {color: pink !important; border-color: pink}
-.def.player:before {content: ";. "}
-.def.player:hover:before {content: "[wormwatch] "}
-/* ;;> target image */
-.def.image.targeted {color: lime !important; border-color: lime}
-.def.image.targeted:before {content: ";;> "}
-.def.image.targeted:hover:before {content: "[target image] "}
+/* predefined runes */
+${getNormalRuneCSS()}
 
-/* TIER 2 - THE ABSURD */
-/* ;,> target runespeak */
-.def.masked.targeted {color: yellow !important; border-left: 4px double yellow;}
-.def.masked.targeted:before {content: ";,> (wtf) "}
-.def.masked.targeted:hover:before {content: "[target.. runespeak?] "}
-/* ;;, self image runespeak  */
-.def.image.masked {color: yellow !important; border-left: 4px double yellow;}
-.def.image.masked:before {content: ";;, (wtf) "}
-.def.image.masked:hover:before {content: "[self image... runespeak?] "}
-/* ;,. runespeak wormwatch  */
-.def.masked.player {color: yellow !important; border-left: 4px double yellow;}
-.def.masked.player:before {content: ";,. (wtf) "}
-.def.masked.player:hover:before {content: "[wormwatch... runespeak?] "}
-/* ;.> target wormwatch - not visible */
-.def.player.targeted {color: yellow !important; border-left: 4px double yellow;}
-.def.player.targeted:before {content: ";.> (wtf) "}
-.def.player.targeted:hover:before {content: "[target... wormwatch?] "}
-/* ;;. (self?) image wormwatch */
-.def.image.player {color: yellow !important; border-left: 4px double yellow;}
-.def.image.player:before {content: ";;. (wtf) "}
-.def.image.player:hover:before {content: "[wormwatch... image?] "}
-
-/* TIER 3 - THE PROFANE */
-/* ;;,> targeted runespeak image */
-.def.image.masked.targeted {color: orange !important; border-color: orange;}
-.def.image.masked.targeted:before {content: ";;,> ( S T O P ) "}
-.def.image.masked.targeted:hover:before {content: "[target runespeak image tongue writhing of images unseen by human eyes] "}
-/* ;,.> targeted runespeak wormwatch */
-.def.masked.player.targeted {color: orange !important; border-color: orange;}
-.def.masked.player.targeted:before {content: ";,.> ( N O ) "}
-.def.masked.player.targeted:hover:before {content: "[target runespeak wormwatch induced hallucinations of worms and worms and worms and worms and worms and worms and worms and worms] "}
-/* ;;,. self-image runespeak wormwatch */
-.def.image.masked.player {color: orange !important; border-color: orange;}
-.def.image.masked.player:before {content: ";;,. ( C E A S E ) "}
-.def.image.masked.player:hover:before {content: "[wormwatch runespeak image shadows cast upon her face distorting twisting desecrating those who bear witness] "}
-/* ;;.> targeted image wormwatch  */
-.def.image.player.targeted {color: orange !important; border-color: orange;}
-.def.image.player.targeted:before {content: ";;.> ( D O N ' T ) "}
-.def.image.player.targeted:hover:before {content: "[target wormwatch image manipulation of this Plane with silken touch and grasping claws] "}
-
-/* TIER 4 - THE ABYSS */
-/* ;;,.> target runespeak wormwatch image - exodia assembled - annihilation imminent */
-.def.image.masked.player.targeted {
-    color: white !important;
-    border: 9px double pink;
-    background: red !important;
-}
-.def.image.masked.player.targeted:before {content: "[S̴T̷O̵P̴  you didn't have to do this P̷͚̬̜͠Ḷ̶͍̂̑Ẽ̷̬͘͘A̵̗͗S̷̱͗̾͠Ē̸̹̹͒͋] |||||| "}
-.def.image.masked.player.targeted:hover:before {content: "[w̸͕͝i̷̦̚t̵̤̓h̷͙̄ ̵̭͠ḿ̷̲ǘ̴̞t̶̺͋e̴̡̅d̴͓̾ ̴̲͊F̸͎̓ö̵̲́r̸̰͒m̷̦̋e̷̘̊ ̷̜̑ā̷̟n̷̻̏ď̷̲ ̸̦͌t̵̫͝i̷̦͝g̷̬̋ḧ̶̤́ṭ̶̓e̶͖̔n̵̂͜e̸̻̐d̸͝ͅ ̴̤̈g̴̲͐r̶̹̈́í̵͙p̴͖̄ ̷̳͒S̸̲̈́h̵͉̊e̵͉͋ ̷̰̚s̵̾ͅp̴̙͐ḛ̷̇a̴̒ͅk̸̤̋s̵̫̈́ ̷͉̋b̴̮̉e̸̪͝y̷̻͋o̶̫̔n̷͙͂d̶̮̀ ̸̬̅ṯ̸̅h̷̻͂ē̸̗ ̷̞̇ẃ̷͔o̵̳͐r̶̛̮d̶̠̉s̵̅ͅ ̸͇̆S̷̼̚h̷̰̉e̴̞͝ ̷̗̓k̵̪̾n̴͍̽o̴̲͂w̴̧͝s̷̰͌ ̷̖̈i̶̤̅n̵̲̽ṭ̶͂o̴̯͗ ̶̬͝ṫ̶̝h̶̛͔e̵͗ͅ ̵͓͠è̴̺t̸̬̎h̴͙̍e̶̛̮r̷̼̈́ ̸̲͒o̵̪͗f̶̛̹ ̵̣̇ẗ̴͖h̴̼̉e̶̳͝ ̶̭͌m̷̦̎o̵̡͋ṯ̷̈́h̷̜͌ë̸͖́r̵̝͆ ̴͙̈́a̶̠͌l̴͕̂w̵̤̔a̸͎͝y̸̺̌s̸̀ͅ ̶̮́t̸̲͌ḧ̴͈i̸͙͝r̸̭̓s̸̲͂t̵̮̐i̷̞͆n̷̖̆g̸̟͑ ̸̤̓ḟ̶̥ó̷̧r̶̤̋ ̶̹̎t̵̳̐h̶͔̾e̶̗̅ ̴̻̀b̷͓̅ó̸̬s̵̹̃ỏ̵̮m̵̩͊ ̵͖͝o̴͙͂f̸͎͋ ̶̹̏ṱ̶̓ḧ̵̟́e̸̢̒ ̶͙̽m̵̲̚i̷̻̔l̸̜͌k̶̭̀ ̴̱̇t̶̬͒ḩ̸̛a̷̡͝t̸̟͆ ̴̢̋n̶͙̅é̷ͅv̵̜̾e̴̪͝r̴̠̊ ̵̪̔d̴̰̏r̴͍̿í̵̘ẻ̷̢s̵̤͑ ̸̞̆n̵̬͂o̵̭͗ ̴̱̈ḿ̵̩a̴̡͝t̵̘͌ẗ̴́ͅě̷̞r̷̙̔ ̷̫̊w̶̹͋i̴̪̒ṫ̸̪h̴̨̀i̶̧͠n̴͔͆ ̶̜̂n̵̹̅õ̷̹r̷̻͘ ̶͙̍w̴͆ͅḯ̴͜t̷̗̓h̴̢̓o̷̙͛u̸̙͛t̸̺̿ ̶͎̍b̸̡͝ư̵̮t̴̬̕ ̶̦̅f̶̧̀o̷̥̎r̸̈́͜e̴̺̎v̶̬̓e̷̺̽r̸͚̍ ̵̩͠a̷͔͌ñ̴̰d̸͙̑ ̸͍͐ḛ̸̓t̵͍̚e̷͎͗r̶̬̉ñ̶̤ḁ̵̋l̴̪͒ ̵̺̽l̶̟͐î̵͎k̴̟̀e̴̥̽ ̵̡̈́ť̴̺h̶͍̄ẹ̵̊ ̴̥͑ṅ̵̢i̸̖̅g̶͙̊h̵̝̐t̶̞͝ ̴͚͠t̵̳̒h̶̞͌a̵͇̕t̵͔̉ ̶̱́c̴̛̙a̸̮̾l̸̻̔l̴̢̀s̷̹̈ ̶̣̌t̵̪̅o̷̰͒ ̵̗͛t̴͕̔h̶͈̐o̴͙͋s̶̖͆e̶̛̟ ̷͎́ẅ̷͉́h̵̢̋o̷̺̾ ̴̳̓ẃ̴̩a̷̖͗ṯ̴̎c̴͘ͅḣ̴̠ ̴̮̃t̴̺̍ḧ̸̨ḛ̴͆i̸̞͋r̴̳̈́ ̶̣͗s̵̻̄u̴͈͛ņ̸̌k̴̠͗ȩ̷͝n̵̢͠ ̸̮̍y̷͉̓e̶͇̍l̶̮̔ḻ̶̈ó̸̲w̶͎͗ ̷͈̀m̸̢͆o̷̞̾o̶̮͐n̶̹̐s̸̗͒ ̸͖̓w̶̙͛h̴̎ͅo̶͚͝ ̸̧̆k̶͚̄n̸͘ͅo̴͉͂w̶̦̎ ̷͙͝l̴͕̄i̵̢̓k̴̩̈e̸̩̐ ̸̓͜W̴̺̃ë̴̦́ ̸̧́t̶͓́ḧ̷͔́a̵͉̽t̴̩̓ ̸̯̅y̸̝͗e̷̊͜ ̵̠̎s̷̟͆h̵͈̿ả̸̧l̵̘̂l̴̙͗ ̵̝͂l̷̙̃e̸̜͗ā̸̜r̶̢͠n̶̳̓ ̶̡̿Ḩ̵͝è̷̮r̴͈͗ ̷̿ͅn̶̜͊a̸̡͆m̴̱͝ẻ̸̳ ̷̛̫i̸̊ͅn̵̘̿ ̴̹͘t̷̽͜ĭ̷̥m̸̘͝e̶̻̎ ̸̋ͅd̴̤̄ē̷̤a̶̲͠r̶͓͒ ̵̡̌c̴̰̅h̸̲̚ȋ̶̞l̴̯͋d̴̮̽ ̷͖̇í̷͎n̷̙̉ ̴̯̆g̵̥̕ö̷͉o̶̰͛d̷̺͌ ̸̟̆d̶̼̈u̴̝͘é̶̳ ̷̳͝t̶͎̀i̴͔̽m̸͇̍ę̴͆ ̸͎̏W̸̯͗ȇ̵͔ ̵͕̐w̶̹͑ḯ̸̞l̵̻̚l̴̨̏ ̴̨͝c̵̍ͅa̵̹͛s̶̖͐t̸̟̊e̸̼͛ ̷̻̾ȏ̸̥u̸̻͋r̴͕̉ ̵̖̔F̵̲̕o̷̪̽ṛ̶͘m̵̳͐e̶̗̋ṡ̴̳ ̶͍̇ủ̵̘p̶̪͋o̴͘ͅn̸̠̈ ̸͖̈́t̴̡̄h̵͚̚i̴͎̍s̷͇̈́ ̸̙̽f̶̤̚ö̸̼́ö̴̘́l̴̗̊i̸͍̕s̴̢̽h̸̹͊ ̶̳̉p̸̺͝ḽ̵̀a̴̩͆č̴͕ę̴̅ ̵̞̌ó̸̪n̶͙͆c̶̺̍è̷̝ ̷̨͊a̷̙͊g̴͉̐à̶̲ǐ̶̫n̷͙͘ ̸͙̐ã̴̜t̷̠̎ ̶̞̅l̵̺̀ǎ̵̺s̸̹͑t̷̻͝ ̵͉͗o̴̡̾n̴̻̚c̸̫͝è̸̹ ̴̙͋a̸͈͝g̷͔̾a̸̳̓ì̵̫n̸̤͒ ̷̮̀a̵̬̿t̴̼̉ ̵̯͑l̵̝̋a̶̮̾s̵̭̈́ẗ̶̺́] "}
+/* crazy runes */
+${getCrazyRuneCSS()}
 
 /* imshyuwu */
 .hide-live-body {
@@ -213,24 +411,25 @@ article:hover .reveal-button {
 
 
 
-/* runereader */
+
+/* RUNEREADER */
+
 
 const FUNCTION_ENCIPHER = windowRequire("util/cipher").convertToRandString  // normal cypher function
 const FUNCTION_DECIPHER = function(e,t) { return e.replace(/</g, "&lt;").replace(/>/g, "&gt;") }  // return uncophered text >:)
 
+/* show runes as original madoka runes */
 function encipherRunes() {
-  // show runes as original madoka runes
   windowRequire("util/cipher").convertToRandString = FUNCTION_ENCIPHER
 }
 
+/* show all runes as plaintext */
 function decipherRunes() {
-  // show all runes as plaintext
-  console.log("deciphering runes...")
   windowRequire("util/cipher").convertToRandString = FUNCTION_DECIPHER
 }
 
+/* toggle runereader on and off */
 function toggleRunereader() {
-  // toggle runereader on and off
   RUNEREADER_STATE = !RUNEREADER_STATE  // invert
   let link = document.getElementById(TOGGLE_BUTTON_ID).firstChild
   link.innerText = RUNEREADER_STATE ? RUNEREADER_ON : RUNEREADER_OFF  // set button text
@@ -248,42 +447,41 @@ function toggleRunereader() {
 
 
 
+/* SHIMMING */
 
-/* shimming */
 
-
+/* replace vanilla socket.onmessage with our own */
 function replaceSocketOnmessage() {
-  // replace vanilla socket.onmessage with our own
   vanilla_socket_onmessage = windowRequire("connection/state").socket.onmessage  // save
   windowRequire("connection/state").socket.onmessage = modified_socket_onmessage  // shim
-  console.log("[reveal] socket.onmessage replaced :)")  // hooray
+  console.debug("[reveal] socket.onmessage replaced :)")  // hooray
 }
 
 
+/* keep trying the shim until it succeeds */
 async function doTheShim(delay=100) {
-  // keep trying to shim our function in there until it succeeds
-  // will often fail cause window.require hasn't loaded or the method itself isn't defined in vanilla js yet
+  // can often fail cause window.require hasn't loaded or the method itself isn't defined in vanilla js yet
   let totalTime = 0
   while (true) {
     try {
       replaceSocketOnmessage()
       break  // succeeded, bail
     } catch {
-      await sleep(delay)  // wait a mo and try again
+      await sleep(delay)  // failed, wait a mo and try again
       totalTime += delay
     }
   }
-  console.log("shim complete, took " + totalTime + "ms")
+  console.debug("shim complete, took " + totalTime + "ms")
 }
 
 
+/* our modified socket.onmessage function. grabs the messages we care about and passes everything back to vanilla js as it was received */
 function modified_socket_onmessage({data: e}, concatMessage=false) {
-  // our modified socket.onmessage function. grabs the messages we care about and passes everything back to vanilla js as it was received
   let flag = e[0].codePointAt()  // convert to int cause comparing unprintable characters is weird
   let payload = e.slice(1)
 
   // separate concatenated payloads and execute them separately
-  if (flag === message.concat) {
+  if (flag === MESSAGE.concat) {
     payload = JSON.parse(payload)
     for (const msg of payload) {
       modified_socket_onmessage({data: msg}, concatMessage=true)  // unroll and process each msg on our side
@@ -297,7 +495,7 @@ function modified_socket_onmessage({data: e}, concatMessage=false) {
   }
 
   // insert new post
-  if (flag === message.insertPost) {
+  if (flag === MESSAGE.insertPost) {
     payload = JSON.parse(payload)
     addRevealButtonToPostID(payload.id)  // go go gadget insert reveal button
   }
@@ -306,23 +504,27 @@ function modified_socket_onmessage({data: e}, concatMessage=false) {
 
 
 
-/* html - runereader */
 
+/* HTML - RUNEREADER */
+
+
+/* add our pretty css rules to doc header */
 function addCSS() {
-  // add our pretty css rules to doc header
   let style = document.createElement("style")
   style.id = RUNEREADER_CSS_ELM_ID
   style.innerText = LOVELY_CSS
   document.head.append(style)
 }
 
+
+/* remove our pretty css rules from doc header */
 function removeCSS() {
-  // remove our pretty css rules from doc header... rip...
   document.getElementById(RUNEREADER_CSS_ELM_ID).remove()
 }
 
+
+/* add footer button to toggle runes */
 function addRunereaderToggleFooterButton() {
-  // add footer button to toggle runes
   let button = document.createElement("span")
   button.classList.add("act")
   button.id = TOGGLE_BUTTON_ID
@@ -339,10 +541,11 @@ function addRunereaderToggleFooterButton() {
 
 
 
-/* html - reveal contents */
 
+/* HTML - REVEAL */
+
+/* poop out a fresh reveal button that we can slap onto posts */
 function createRevealButton() {
-  // poop out a fresh reveal button that we can slap onto posts
   let link = document.createElement("a")
   link.classList.add("svg-link", "noscript-hide", "concealed", "reveal-button")
   link.addEventListener(
@@ -350,7 +553,6 @@ function createRevealButton() {
       let post = clickEvent.target.closest("article")
       let allPosts = windowRequire("state").posts.models
       let trueBody = allPosts[post.id.slice(1)].body  // slice the leading "p" from post id to lookup in model by post number alone
-      // todo add a fake bq that displays the true text instead of alert
       alert(trueBody)
     }
   )
@@ -359,8 +561,8 @@ function createRevealButton() {
 }
 
 
+/* add reveal button to existing posts already on the page */
 async function addRevealButtonToPosts() {
-  // add reveal button to existing posts already on the page
   while (!Object.keys(windowRequire("state").posts.models).length) {
     // wait here until posts model is populated
     await sleep(100)  // probably a better way to do this.....
@@ -374,8 +576,8 @@ async function addRevealButtonToPosts() {
 }
 
 
+/* add a reveal button into the header of given postID */
 function addRevealButtonToPostID(postID) {
-  // add a reveal button into the header of given postID
   let postHeader = document.querySelector(`#p${postID} header`)
   // post doesn't exist...
   if (!postHeader) {
@@ -394,14 +596,14 @@ function addRevealButtonToPostID(postID) {
 
 
 
-
-
 async function main() {
   announce()
   addCSS()
+
   // runereader
   addRunereaderToggleFooterButton()
   decipherRunes()
+
   // reveal posts
   await sleep(2000)
   await doTheShim()  // so we can listen for post insertion events
